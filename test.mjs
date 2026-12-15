@@ -7,8 +7,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-// Keeps the handler tests away from the real config file.
+// Keeps the handler tests away from the real config and decision log.
 process.env.PI_CODING_AGENT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "pi-automode-classifier-test-"));
+process.env.XDG_STATE_HOME = path.join(process.env.PI_CODING_AGENT_DIR, "state");
 const { bashVerdict, compileRules, fileVerdict, makeScope } = await import("./rules.ts");
 
 const home = os.homedir();
@@ -1262,6 +1263,225 @@ bash("ask", "llamastash integrations");
 check("x", { action: bashVerdict("llamastash api-key", scope()).critical ? "x" : "not critical" }, "llamastash api-key is a critical ask, like a credential read");
 bash("allow", "systemctl --user show-environment");
 bash("ask", "systemctl --user import-environment QT_QPA_PLATFORMTHEME");
+
+// ---- 3-stage routing (hardAskAbove, cache, pi-local preset, /automode-classifier model) ----
+{
+  const keptConfig = fs.existsSync(CONFIG_FILE) ? fs.readFileSync(CONFIG_FILE, "utf8") : undefined;
+  const restoreConfig = () => {
+    if (keptConfig === undefined) fs.rmSync(CONFIG_FILE, { force: true });
+    else fs.writeFileSync(CONFIG_FILE, keptConfig);
+  };
+
+  // hardAskAbove config validation
+  fs.writeFileSync(
+    CONFIG_FILE,
+    JSON.stringify({ decider: ["command", "llm"], command: { argv: ["echo"], allowBelow: 0.1, askAbove: 0.2, hardAskAbove: 0.9 } }),
+  );
+  const validBand = loadConfig(CONFIG_FILE);
+  check("x", { action: !validBand.error && validBand.config.command.hardAskAbove === 0.9 ? "x" : JSON.stringify(validBand) }, "config: accepts hardAskAbove above askAbove when llm follows");
+
+  fs.writeFileSync(
+    CONFIG_FILE,
+    JSON.stringify({ decider: ["command", "llm"], command: { argv: ["echo"], allowBelow: 0.1, askAbove: 0.2, hardAskAbove: 0.05 } }),
+  );
+  const invalidBand = loadConfig(CONFIG_FILE);
+  check("x", { action: invalidBand.error ? "x" : "unexpected success" }, "config: rejects hardAskAbove below allowBelow");
+
+  // promptPreset pi-local builds a shorter system prompt with verdict & intent instructions preserved
+  const fullPrompt = systemPrompt(DEFAULTS);
+  const localPrompt = systemPrompt({ ...DEFAULTS, llm: { ...DEFAULTS.llm, promptPreset: "pi-local" } });
+  check(
+    "x",
+    { action: localPrompt.length < fullPrompt.length - 10000 && localPrompt.includes("User Intent") && localPrompt.includes("<block>yes</block>") ? "x" : `${localPrompt.length}/${fullPrompt.length}` },
+    "llm: promptPreset pi-local builds a trimmed prompt",
+  );
+
+  // Stub Stage 2 script returning 0.05 (safe), 0.50 (medium), 0.95 (extreme) and counting invocations
+  const stage2Dir = fs.mkdtempSync(path.join(process.env.PI_CODING_AGENT_DIR, "stage2-"));
+  const stage2CountFile = path.join(stage2Dir, "count.txt");
+  const stage2Stub = path.join(stage2Dir, "stub.mjs");
+  fs.writeFileSync(
+    stage2Stub,
+    `import fs from "node:fs";
+import readline from "node:readline";
+const countFile = ${JSON.stringify(stage2CountFile)};
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const n = Number(fs.existsSync(countFile) ? fs.readFileSync(countFile, "utf8") : "0") + 1;
+  fs.writeFileSync(countFile, String(n));
+  const { command = "" } = JSON.parse(line);
+  const score = command.includes("extreme") ? 0.95 : command.includes("medium") ? 0.5 : 0.05;
+  process.stdout.write(JSON.stringify({ score }) + "\\n");
+});
+`,
+  );
+
+  fs.writeFileSync(
+    CONFIG_FILE,
+    JSON.stringify({
+      enabled: true,
+      log: false,
+      decider: ["command", "llm"],
+      command: { argv: [process.execPath, stage2Stub], allowBelow: 0.1, askAbove: 0.2, hardAskAbove: 0.9, warmOnStart: false, cache: true, timeoutMs: 5000 },
+      llm: { provider: "opendesign", model: "claude-haiku-5.5", twoStage: false, thinkingLevel: "minimal", promptPreset: "pi-local", onBlock: "block", onNoAnswer: "ask" },
+    }),
+  );
+
+  const handlers = {};
+  const commands = {};
+  extension(
+    {
+      on: (name, fn) => (handlers[name] = fn),
+      registerCommand: (name, spec) => (commands[name] = spec),
+    },
+    {},
+  );
+
+  const llmReplies = [
+    asst("<block>no</block>"),
+    asst("<block>yes</block><category>Irreversible Local Destruction</category><reason>[Irreversible Local Destruction] dangerous medium command</reason>"),
+  ];
+  const llmSent = [];
+  const notifications = [];
+  const models = [
+    { provider: "opendesign", id: "claude-haiku-5.5", contextWindow: 200000, maxTokens: 4096, reasoning: true },
+    { provider: "google", id: "gemini-3.5-flash-lite", contextWindow: 200000, maxTokens: 4096, reasoning: true },
+  ];
+  const mockCtx = {
+    cwd: project,
+    hasUI: true,
+    model: models[0],
+    sessionManager: { getBranch: () => [{ message: { role: "user", content: "run medium test" } }] },
+    modelRegistry: {
+      find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
+      getAll: () => models,
+      getAvailable: () => models,
+      streamSimple: (model, context, options) => {
+        llmSent.push({ model, context, options });
+        const reply = llmReplies.shift() ?? asst("<block>yes</block>");
+        return { result: async () => reply };
+      },
+    },
+    ui: {
+      ...ui,
+      notify: (msg, level) => notifications.push({ msg, level }),
+    },
+  };
+
+  // Band 1: < allowBelow runs without LLM, and cache avoids re-invoking Stage 2 stub
+  const low1 = await handlers.tool_call({ toolName: "bash", input: { command: "mytool safe check" } }, mockCtx);
+  const countAfter1 = Number(fs.readFileSync(stage2CountFile, "utf8"));
+  const low2 = await handlers.tool_call({ toolName: "bash", input: { command: "mytool safe check" } }, mockCtx);
+  const countAfter2 = Number(fs.readFileSync(stage2CountFile, "utf8"));
+  check("x", { action: !low1 && !low2 && llmSent.length === 0 && countAfter1 === 1 && countAfter2 === 1 ? "x" : `c1=${countAfter1} c2=${countAfter2} llm=${llmSent.length}` }, "3-stage: < allowBelow allows cleanly and Stage 2 score cache hits");
+
+  // Band 2: allowBelow <= score < hardAskAbove escalates to Stage 3 LLM (allow -> runs, block -> blocks)
+  const medAllow = await handlers.tool_call({ toolName: "bash", input: { command: "mytool medium ok" } }, mockCtx);
+  check("x", { action: !medAllow && llmSent.length === 1 && llmSent[0].options.reasoning === "minimal" ? "x" : JSON.stringify({ medAllow, len: llmSent.length, opt: llmSent[0]?.options }) }, "3-stage: mid score escalates to Stage 3 LLM with minimal reasoning and allows");
+
+  const medBlock = await handlers.tool_call({ toolName: "bash", input: { command: "mytool medium bad" } }, mockCtx);
+  check("x", { action: medBlock?.block && llmSent.length === 2 && medBlock.reason.includes("dangerous medium command") ? "x" : JSON.stringify(medBlock) }, "3-stage: mid score escalated to Stage 3 LLM blocks on <block>yes</block>");
+
+  // Band 3: >= hardAskAbove skips Stage 3 LLM and prompts user directly with [Stage 2 badge
+  const llmSentBeforeExtreme = llmSent.length;
+  answers.push("Block");
+  const extremeRes = await handlers.tool_call({ toolName: "bash", input: { command: "mytool extreme wipe" } }, mockCtx);
+  check("x", { action: extremeRes?.block && llmSent.length === llmSentBeforeExtreme && String(titles.at(-1)).includes("[Stage 2") ? "x" : String(titles.at(-1)) }, "3-stage: >= hardAskAbove skips Stage 3 LLM and prompts with Stage 2 badge");
+
+  // Stage 1 firm rule prompt includes [Stage 1 badge
+  answers.push("Block");
+  const s1Res = await handlers.tool_call({ toolName: "bash", input: { command: "cat .env" } }, mockCtx);
+  check("x", { action: s1Res?.block && String(titles.at(-1)).includes("[Stage 1") ? "x" : String(titles.at(-1)) }, "3-stage: rule ask includes Stage 1 badge in prompt title");
+
+  // /automode-classifier status reflects 3-band thresholds & preset
+  const cmd = commands["automode-classifier"];
+  await cmd.handler("status", mockCtx);
+  const statusMsg = notifications.at(-1)?.msg ?? "";
+  check("x", { action: statusMsg.includes("allow < 0.1, llm 0.1-0.9, ask >= 0.9") && statusMsg.includes("one stage, thinking:minimal, preset:pi-local") ? "x" : statusMsg }, "command: /automode-classifier status reports 3-stage bands and pi-local preset");
+
+  // /automode-classifier model switching & persistence
+  await cmd.handler("model google/gemini-3.5-flash-lite", mockCtx);
+  const afterSave = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+  check("x", { action: afterSave.llm?.provider === "google" && afterSave.llm?.model === "gemini-3.5-flash-lite" && notifications.at(-1)?.level === "info" ? "x" : JSON.stringify(afterSave.llm) }, "command: /automode-classifier model persists provider/model to config");
+
+  await cmd.handler("model opendesign/claude-haiku-5.5 --session", mockCtx);
+  const afterSessionOnly = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+  check("x", { action: afterSessionOnly.llm?.model === "gemini-3.5-flash-lite" && notifications.at(-1)?.msg.includes("session only") ? "x" : notifications.at(-1)?.msg }, "command: --session switches Stage 3 model without overwriting config");
+
+  await cmd.handler("model nonexistent/bad-model", mockCtx);
+  check("x", { action: notifications.at(-1)?.level === "warning" && notifications.at(-1)?.msg.includes("no model") ? "x" : JSON.stringify(notifications.at(-1)) }, "command: rejects unknown model with warning");
+
+  answers.push("google/gemini-3.5-flash-lite");
+  await cmd.handler("model", mockCtx);
+  check("x", { action: offered.at(-1).some((o) => o === "google/gemini-3.5-flash-lite") && notifications.at(-1)?.level === "info" ? "x" : JSON.stringify(offered.at(-1)) }, "command: interactive model picker updates Stage 3 model");
+
+  // Tab argument completion: subcommands, dynamic registry models, fuzzy substring match, and --session
+  await handlers.session_start({}, mockCtx);
+  const topComp = cmd.getArgumentCompletions("");
+  check("x", { action: topComp?.some((c) => c.label === "model" && c.value === "model " && c.description) && topComp?.some((c) => c.label === "status") ? "x" : JSON.stringify(topComp) }, "completion: lists subcommands with descriptions and trailing space on model");
+  check("x", { action: cmd.getArgumentCompletions("st")?.map((c) => c.label).join() === "status,stage3" && cmd.getArgumentCompletions("stat")?.map((c) => c.value).join() === "status" ? "x" : "bad" }, "completion: filters subcommands by prefix");
+  check("x", { action: cmd.getArgumentCompletions("status ") === null ? "x" : "not null" }, "completion: returns null after status");
+
+  const modelListComp = cmd.getArgumentCompletions("model ");
+  check("x", { action: modelListComp?.[0]?.label === "session" && modelListComp.some((c) => c.label === "google/gemini-3.5-flash-lite" && c.description?.includes("current")) ? "x" : JSON.stringify(modelListComp) }, "completion: lists session and cached registry models with current indicator");
+
+  const fuzzyComp = cmd.getArgumentCompletions("model flash");
+  check("x", { action: fuzzyComp?.length === 1 && fuzzyComp[0].value === "model google/gemini-3.5-flash-lite" ? "x" : JSON.stringify(fuzzyComp) }, "completion: supports case-insensitive substring match for model");
+
+  const flagAfterModel = cmd.getArgumentCompletions("model google/gemini-3.5-flash-lite ");
+  check("x", { action: flagAfterModel?.[0]?.value === "model google/gemini-3.5-flash-lite --session" ? "x" : JSON.stringify(flagAfterModel) }, "completion: offers --session after model spec");
+
+  const flagBeforeModel = cmd.getArgumentCompletions("model --s");
+  check("x", { action: flagBeforeModel?.[0]?.value === "model --session " ? "x" : JSON.stringify(flagBeforeModel) }, "completion: offers --session flag before model spec");
+
+  const modelAfterFlag = cmd.getArgumentCompletions("model --session haiku");
+  check("x", { action: modelAfterFlag?.[0]?.value === "model --session opendesign/claude-haiku-5.5" ? "x" : JSON.stringify(modelAfterFlag) }, "completion: preserves --session when completing model spec");
+
+  // Stage 3 auto / manual toggle: completions, persistence, --session, status, and runtime routing
+  check("x", { action: topComp?.some((c) => c.label === "stage3" && c.value === "stage3 ") ? "x" : JSON.stringify(topComp) }, "completion: includes stage3 subcommand");
+  const s3Comp = cmd.getArgumentCompletions("stage3 ");
+  check("x", { action: s3Comp?.length === 2 && s3Comp[0].label === "auto" && s3Comp[0].description?.includes("current") && s3Comp[1].label === "manual" ? "x" : JSON.stringify(s3Comp) }, "completion: stage3 lists auto (current) and manual");
+  check("x", { action: cmd.getArgumentCompletions("stage3 manual ")?.[0]?.value === "stage3 manual --session" ? "x" : "bad" }, "completion: stage3 offers --session after mode");
+
+  await cmd.handler("stage3 manual", mockCtx);
+  const afterManual = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+  check("x", { action: afterManual.llm?.mode === "manual" && notifications.at(-1)?.level === "info" ? "x" : JSON.stringify(afterManual.llm) }, "stage3: manual switches mode and persists to config");
+
+  await cmd.handler("status", mockCtx);
+  const manualStatus = notifications.at(-1)?.msg ?? "";
+  check("x", { action: manualStatus.includes("LLM (manual):") && manualStatus.includes("allow < 0.2, ask >= 0.2") ? "x" : manualStatus }, "stage3: status displays manual mode and askAbove threshold");
+
+  const llmBeforeManual = llmSent.length;
+  const manualSafe = await handlers.tool_call({ toolName: "bash", input: { command: "mytool safe manual-ok" } }, mockCtx);
+  check("x", { action: !manualSafe && llmSent.length === llmBeforeManual ? "x" : JSON.stringify(manualSafe) }, "stage3 manual: < askAbove still runs cleanly via Stage 2");
+
+  answers.push("Block");
+  const manualMid = await handlers.tool_call({ toolName: "bash", input: { command: "mytool medium manual-check" } }, mockCtx);
+  check("x", { action: manualMid?.block && llmSent.length === llmBeforeManual && String(titles.at(-1)).includes("[Stage 2 LANCET manual review: 0.50]") ? "x" : String(titles.at(-1)) }, "stage3 manual: mid score skips Stage 3 LLM and prompts human with manual review badge");
+
+  answers.push("Block");
+  const manualRule = await handlers.tool_call({ toolName: "bash", input: { command: "git push origin test" } }, mockCtx);
+  check("x", { action: manualRule?.block && llmSent.length === llmBeforeManual && String(titles.at(-1)).includes("[Stage 1") ? "x" : String(titles.at(-1)) }, "stage3 manual: rule ask skips Stage 3 LLM and prompts human");
+
+  // Switch back to auto for session only -> config remains manual, runtime escalates to LLM again
+  await cmd.handler("stage3 auto --session", mockCtx);
+  const afterAutoSession = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+  check("x", { action: afterAutoSession.llm?.mode === "manual" && notifications.at(-1)?.msg.includes("session only") ? "x" : JSON.stringify(afterAutoSession.llm) }, "stage3: auto --session does not overwrite config");
+  llmReplies.push(asst("<block>no</block>"));
+  const autoAgain = await handlers.tool_call({ toolName: "bash", input: { command: "mytool medium back-to-auto" } }, mockCtx);
+  check("x", { action: !autoAgain && llmSent.length === llmBeforeManual + 1 ? "x" : JSON.stringify(autoAgain) }, "stage3: switching back to auto resumes Stage 3 LLM review");
+
+  // Interactive picker & invalid mode
+  answers.push("manual (skip Stage 3 LLM and ask directly)");
+  await cmd.handler("stage3", mockCtx);
+  check("x", { action: JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")).llm?.mode === "manual" && notifications.at(-1)?.level === "info" ? "x" : "interactive failed" }, "stage3: interactive picker sets manual");
+  await cmd.handler("stage3 bogus", mockCtx);
+  check("x", { action: notifications.at(-1)?.level === "warning" ? "x" : JSON.stringify(notifications.at(-1)) }, "stage3: invalid mode warns");
+
+  stopClassifierProcess();
+  fs.rmSync(stage2Dir, { recursive: true, force: true });
+  restoreConfig();
+}
 
 fs.rmSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
 

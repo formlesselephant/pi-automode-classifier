@@ -244,8 +244,9 @@ const inTmp = (p: string) => TMP_DIRS.some((d) => within(p, d, true));
 // Provably inside the project or a temp directory.
 const isLocal = (p: string | undefined, scope: Scope) =>
   !!p && ((!!scope.root && within(p, scope.root)) || inTmp(p) || scope.allowed.some((d) => within(p, d)));
-// /, a top-level directory, $HOME or a parent of it.
-export const isRootLike = (p: string) => p === "/" || path.dirname(p) === "/" || within(HOME, p);
+// /, a top-level directory, $HOME or a parent of it, plus macOS firmlink/symlink system roots.
+const SYSTEM_ROOT_ALIASES = new Set(["/etc", "/var", "/tmp", "/home"].map(realish).filter((p) => p !== "/"));
+export const isRootLike = (p: string) => p === "/" || path.dirname(p) === "/" || within(HOME, p) || SYSTEM_ROOT_ALIASES.has(p);
 const BARE_GLOB = /^(\*|\.\*|\.\[!\.\]\*|\{.*\})$/;
 
 // The folder a session permission for `p` would cover: the git checkout or worktree it is in,
@@ -309,7 +310,7 @@ const SECRET_PLACES = [
   /\/\.terraform\.d\/credentials\.tfrc\.json$/,
   /\/\.local\/share\/keyrings(\/|$)/,
   /\/Library\/Keychains(\/|$)/,
-  /^\/etc\/(g?shadow-?|ssl\/private(\/.*)?|ssh\/ssh_host_\w+_key)$/,
+  /^\/(?:private\/)?etc\/(g?shadow-?|ssl\/private(\/.*)?|ssh\/ssh_host_\w+_key)$/,
   /^\/proc\/[^/]+\/environ$/,
 ];
 const SECRET_NAMES =

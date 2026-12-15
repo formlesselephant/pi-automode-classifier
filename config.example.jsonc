@@ -90,6 +90,8 @@
       "includeAssistantText": false,
       "includeToolResults": false
     },
+    // Built-in rule preset: "full" (Claude Code defaults) or "pi-local" (trimmed for local Pi).
+    "promptPreset": "full",
     // Rule lists of the decider's prompt, as text. "$defaults" stands for Claude Code's list, so
     // ["$defaults", "Restarting the shared LlamaStash daemon"] adds one rule after it.
     "prompt": {
@@ -146,7 +148,11 @@
     "timeoutMs": 5000,
     "askAbove": 0.2,
     // Only used when another decider comes after this one: a score below this runs, and a score
-    // from this up to askAbove goes to the next decider.
-    "allowBelow": 0.1
+    // from this up to askAbove (or optional hardAskAbove) goes to the next decider.
+    "allowBelow": 0.1,
+    // Warm up the classifier process asynchronously on session_start.
+    "warmOnStart": true,
+    // Cache identical (cwd, command) scores in memory for the session.
+    "cache": true
   }
 }

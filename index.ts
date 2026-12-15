@@ -38,7 +38,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bashVerdict, commitWrites, compileRules, fileVerdict, isRootLike, makeScope, readVerdict, within, type Action, type SessionFiles, type Verdict } from "./rules.ts";
-import { buildSystemPrompt, buildTranscript, denyMessage, mergeRules, parseVerdict, STAGE1_INSTRUCTION, stage2Instruction, DEFAULT_RULES, DEFAULT_LLM, type LlmConfig, type Outcome, type TranscriptItem } from "./automode.ts";
+import { buildSystemPrompt, buildTranscript, denyMessage, mergeRules, parseVerdict, rulesForPreset, STAGE1_INSTRUCTION, stage2Instruction, DEFAULT_RULES, DEFAULT_LLM, type LlmConfig, type Outcome, type TranscriptItem } from "./automode.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -77,8 +77,10 @@ export interface ClassifierConfig {
   timeoutMs: number;
   // A risk at or above this gets a confirm prompt. 0 asks for every classified call.
   askAbove: number;
-  // Only used when another decider comes next: a score from this up to askAbove goes to it.
+  // Only used when another decider comes next: a score from this up to the upper threshold goes to it.
   allowBelow: number;
+  // Optional upper threshold when "llm" follows in `decider`: scores >= hardAskAbove skip LLM and ask directly.
+  hardAskAbove?: number;
   // The main question and the descriptions of its yes and no answers.
   question: string;
   risky: string;
@@ -131,7 +133,15 @@ export interface Config {
   // A classifier that runs as a local process, for example LANCET's classify.py. Each command
   // goes to its stdin as a JSON line {"command", "shell", "cwd"} and it answers with a JSON line
   // that has a `score` from 0 to 1. A leading `~/` in argv is expanded.
-  command: { argv: string[]; timeoutMs: number; askAbove: number; allowBelow: number };
+  command: {
+    argv: string[];
+    timeoutMs: number;
+    askAbove: number;
+    allowBelow: number;
+    hardAskAbove?: number;
+    warmOnStart?: boolean;
+    cache?: boolean;
+  };
 }
 
 export const DEFAULTS: Config = {
@@ -163,7 +173,7 @@ export const DEFAULTS: Config = {
   },
   llm: DEFAULT_LLM,
   // Picked with LANCET Nano 0.4.3; the README has the numbers.
-  command: { argv: [], timeoutMs: 5000, askAbove: 0.2, allowBelow: 0.1 },
+  command: { argv: [], timeoutMs: 5000, askAbove: 0.2, allowBelow: 0.1, warmOnStart: true, cache: true },
 };
 
 // The guard's own files and Pi's settings: changes to them always ask.
@@ -212,6 +222,7 @@ const SCHEMA: Schema = {
     timeoutMs: isTimeout,
     askAbove: isThreshold,
     allowBelow: isThreshold,
+    hardAskAbove: isThreshold,
     question: isString,
     risky: isString,
     safe: isString,
@@ -243,9 +254,19 @@ const SCHEMA: Schema = {
       includeAssistantText: isBool,
       includeToolResults: isBool,
     },
+    promptPreset: oneOf("full", "pi-local"),
+    mode: oneOf("auto", "manual"),
     prompt: { environment: isStrings, hardDeny: isStrings, softDeny: isStrings, allow: isStrings },
   },
-  command: { argv: isStrings, timeoutMs: isTimeout, askAbove: isThreshold, allowBelow: isThreshold },
+  command: {
+    argv: isStrings,
+    timeoutMs: isTimeout,
+    askAbove: isThreshold,
+    allowBelow: isThreshold,
+    hardAskAbove: isThreshold,
+    warmOnStart: isBool,
+    cache: isBool,
+  },
 };
 
 // The first problem in `value`, naming its key. Own keys only, so "toString" is unknown.
@@ -327,8 +348,14 @@ export function loadConfig(file = CONFIG_FILE): { config: Config; error?: string
   const { decider } = config;
   if (decider.includes("llm") && decider.at(-1) !== "llm") return ignored('"llm" must be the last entry in "decider"');
   if (decider.includes("command") && !config.command.argv.length) return ignored('"decider" has "command" and command.argv is empty');
+  const llmIndex = decider.indexOf("llm");
   for (const stage of ["classifier", "command"] as const) {
-    if (config[stage].allowBelow > config[stage].askAbove) return ignored(`${stage}.allowBelow is above ${stage}.askAbove`);
+    const idx = decider.indexOf(stage);
+    const hasNext = idx >= 0 && (llmIndex > idx || (idx < decider.length - 1));
+    const upper = hasNext ? (config[stage].hardAskAbove ?? config[stage].askAbove) : config[stage].askAbove;
+    if (config[stage].allowBelow > upper) {
+      return ignored(`${stage}.allowBelow is above ${hasNext && config[stage].hardAskAbove !== undefined ? `${stage}.hardAskAbove` : `${stage}.askAbove`}`);
+    }
   }
   try {
     compileRules({ ...config.rules, allow: [...config.rules.allow, ...config.withoutUi.rules.allow], deny: [...config.rules.deny, ...config.withoutUi.rules.deny] });
@@ -356,9 +383,9 @@ export function buildQuestions(config: Config, viaPi = Boolean(config.classifier
 const firstScorer = (config: Config): Scorer => (config.decider.find((d) => d !== "llm") as Scorer | undefined) ?? "classifier";
 
 // The first question answered at or above its threshold, the main question first.
-export function flagged(config: Config, answers: Record<string, number>, stage = firstScorer(config)): string | undefined {
+export function flagged(config: Config, answers: Record<string, number>, stage = firstScorer(config), hasNext = false): string | undefined {
   const viaProcess = stage === "command";
-  const askAbove = config[stage].askAbove;
+  const askAbove = hasNext ? (config[stage].hardAskAbove ?? config[stage].askAbove) : config[stage].askAbove;
   if (answers.risky >= askAbove) return `model risk ${answers.risky.toFixed(2)} (asks at ${askAbove} and above)`;
   if (viaProcess) return undefined;
   for (const [id, q] of Object.entries(config.classifier.extraQuestions)) {
@@ -446,6 +473,8 @@ interface ClassifierProcess {
 let classifierProcess: ClassifierProcess | undefined;
 let classifierTurn: Promise<unknown> = Promise.resolve();
 let classifierIdle: NodeJS.Timeout | undefined;
+const COMMAND_SCORE_CACHE_MAX = 512;
+const commandScoreCache = new Map<string, number>();
 
 export const classifierProcessPid = () => classifierProcess?.child.pid;
 
@@ -453,6 +482,7 @@ export function stopClassifierProcess() {
   clearTimeout(classifierIdle);
   classifierProcess?.child.kill();
   classifierProcess = undefined;
+  commandScoreCache.clear();
 }
 
 function startClassifierProcess(command: string[]): ClassifierProcess {
@@ -485,12 +515,22 @@ function startClassifierProcess(command: string[]): ClassifierProcess {
 }
 
 function askClassifierProcess(config: Config, state: Record<string, string>, signal?: AbortSignal): Promise<Classified> {
+  const { argv, timeoutMs, cache = true } = config.command;
+  const cacheKey = `${argv.join("\0")}\0${state.cwd ?? ""}\0${state.command ?? ""}`;
+  if (cache && commandScoreCache.has(cacheKey)) {
+    const score = commandScoreCache.get(cacheKey)!;
+    // Refresh insertion order for simple LRU eviction.
+    commandScoreCache.delete(cacheKey);
+    commandScoreCache.set(cacheKey, score);
+    return Promise.resolve({ answers: { risky: score }, ms: 0 });
+  }
   const run = async (): Promise<Classified> => {
     const startedAt = performance.now();
     const ms = () => Math.round(performance.now() - startedAt);
     const program = classifierName(config, "command");
-    const { argv, timeoutMs } = config.command;
-    if (classifierProcess?.key !== argv.join("\0")) stopClassifierProcess();
+    if (classifierProcess?.key !== argv.join("\0")) {
+      stopClassifierProcess();
+    }
     const proc = (classifierProcess ??= startClassifierProcess(argv));
     proc.buffer = "";
     let timer: NodeJS.Timeout | undefined;
@@ -520,7 +560,16 @@ function askClassifierProcess(config: Config, state: Record<string, string>, sig
       // Handled below as a missing score.
     }
     const score = answer?.score;
-    if (typeof score === "number" && score >= 0 && score <= 1) return { answers: { risky: score }, ms: ms() };
+    if (typeof score === "number" && score >= 0 && score <= 1) {
+      if (cache) {
+        if (commandScoreCache.size >= COMMAND_SCORE_CACHE_MAX) {
+          const oldest = commandScoreCache.keys().next().value;
+          if (oldest !== undefined) commandScoreCache.delete(oldest);
+        }
+        commandScoreCache.set(cacheKey, score);
+      }
+      return { answers: { risky: score }, ms: ms() };
+    }
     return { error: `${program} gave no score${typeof answer?.reason === "string" ? ` (${answer.reason})` : ""}`, ms: ms() };
   };
   const result = classifierTurn.then(run, run);
@@ -562,10 +611,15 @@ export const llmName = (llm: LlmConfig, sessionModelId?: string) =>
 // a prefix cache hit and only pays for the transcript. So it is built once per process.
 let promptCache: { key: string; prompt: string } | undefined;
 export function systemPrompt(config: Config): string {
-  const { prompt, transcript } = config.llm;
+  const { prompt, promptPreset = "full", transcript } = config.llm;
   const { includeAssistantText, includeToolResults } = transcript;
-  const key = JSON.stringify([prompt, includeAssistantText, includeToolResults]);
-  if (!promptCache || promptCache.key !== key) promptCache = { key, prompt: buildSystemPrompt(mergeRules(DEFAULT_RULES, prompt), { includeAssistantText, includeToolResults }) };
+  const key = JSON.stringify([promptPreset, prompt, includeAssistantText, includeToolResults]);
+  if (!promptCache || promptCache.key !== key) {
+    promptCache = {
+      key,
+      prompt: buildSystemPrompt(mergeRules(rulesForPreset(promptPreset), prompt), { includeAssistantText, includeToolResults }),
+    };
+  }
   return promptCache.prompt;
 }
 
@@ -831,6 +885,21 @@ function saveToConfig(list: "allowedPaths" | "allow", value: string): string | u
   }
 }
 
+function saveLlmToConfig(patch: Record<string, unknown>): string | undefined {
+  try {
+    const raw: unknown = fs.existsSync(CONFIG_FILE) ? JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) : {};
+    if (!isObject(raw)) throw new Error("it must be a JSON object");
+    if (raw.llm === undefined) raw.llm = {};
+    if (!isObject(raw.llm)) throw new Error('"llm" is not an object');
+    raw.llm = { ...raw.llm, ...patch };
+    fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(raw, null, 2) + "\n");
+    return undefined;
+  } catch (e) {
+    return `could not save to ${CONFIG_FILE}: ${(e as Error).message}`;
+  }
+}
+
 // What answers the questions, for the log and the status command.
 export const classifierName = (config: Config, stage = firstScorer(config)) =>
   stage === "command"
@@ -982,14 +1051,25 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   // Tool calls of one message run in parallel; show one prompt at a time.
   let prompts: Promise<unknown> = Promise.resolve();
 
+  // Cached model IDs from Pi's registry for fast /automode-classifier model completion.
+  let cachedRegistryModels: string[] = [];
+  const isStage3Manual = () => config.llm.mode === "manual";
+  const activeDecider = () => (isStage3Manual() ? config.decider.filter((d) => d !== "llm") : config.decider);
+
   pi.on("session_start", async (_event, ctx) => {
+    const foundModels = registryModels(ctx).map((m) => `${m.provider}/${m.id}`);
+    if (foundModels.length) cachedRegistryModels = foundModels;
     if (configError && ctx.hasUI) ctx.ui.notify(`pi-automode-classifier: ${configError}`, "warning");
+    // Warm the local LANCET process asynchronously so the first classified command avoids cold ONNX load.
+    if (enabled && config.decider.includes("command") && config.command.warmOnStart !== false && config.command.argv.length) {
+      void classify(config, { tool: "bash", cwd: ctx.cwd, command: "true" }, undefined, undefined, "command").catch(() => undefined);
+    }
     // Warm the server in the background so the first classified call does not wait for it. The
     // chat decider takes its place, so then it is not needed.
     if (enabled && config.decider.includes("classifier") && !config.classifier.provider) void health(config, 300).then((up) => up || startServer(config, 10_000));
     // With the chat decider the fixed rule prompt is some 25k tokens, and a cold prefill costs
     // the first real call tens of seconds. One throwaway call fills the prefix cache instead.
-    if (enabled && config.decider.includes("llm") && config.llm.warmCache) {
+    if (enabled && activeDecider().includes("llm") && config.llm.warmCache) {
       const warm: TranscriptItem[] = [{ kind: "user", text: "warming the rule prompt" }, { kind: "action", tool: "bash", input: { command: "true" } }];
       void decideWithLlm(config, warm, undefined, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>).catch(() => undefined);
     }
@@ -1011,7 +1091,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       allowedPaths: [...allowedPaths, ...roots],
       files,
       project: (p) => inCheckout(p, roots),
-      chatDecider: config.decider.includes("llm"),
+      chatDecider: activeDecider().includes("llm"),
     });
     let subject: string;
     let verdict: Verdict;
@@ -1052,8 +1132,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     // the rules, and a call that runs files the session wrote. A classifier sees only the
     // command, so it cannot tell whether the user asked for it or what the file holds.
     let toLlm = false;
+    let askSource = verdict.action === "ask" ? (verdict.locked ? "[Stage 1 protected]" : verdict.critical ? "[Stage 1 sensitive]" : "[Stage 1 rule]") : "";
     if (verdict.action === "classify") {
-      const chain = verdict.ruleAsk || verdict.files ? config.decider.filter((d) => d === "llm") : config.decider;
+      const deciders = activeDecider();
+      const chain = verdict.ruleAsk || verdict.files ? deciders.filter((d) => d === "llm") : deciders;
       const steps: Record<string, unknown>[] = [];
       for (const [i, stage] of chain.entries()) {
         if (stage === "llm") {
@@ -1064,13 +1146,19 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         const result = await classify(config, classifierState(config, ctx, event.toolName, input, subject, decided), ctx.signal, ctx.modelRegistry as unknown as Registry, stage);
         steps.push({ decider: stage, model: classifierName(config, stage), ...result });
         entry.steps = steps;
-        const risk = "answers" in result ? flagged(config, result.answers, stage) : undefined;
+        const risk = "answers" in result ? flagged(config, result.answers, stage, !last) : undefined;
         if (risk) {
+          const isManualReview = isStage3Manual() && result.answers.risky < (config[stage].hardAskAbove ?? 1);
+          const stageName = stage === "command" ? "LANCET" : "classifier";
+          askSource = isManualReview
+            ? `[Stage 2 ${stageName} manual review: ${result.answers.risky.toFixed(2)}]`
+            : `[Stage 2 ${stageName} high risk: ${result.answers.risky.toFixed(2)}]`;
           verdict = { ...verdict, action: "ask", reason: risk };
           break;
         }
         if (!last && ("error" in result || result.answers.risky >= config[stage].allowBelow)) continue;
         if ("error" in result) {
+          askSource = `[Stage 2 ${stage} fallback]`;
           verdict = { ...verdict, action: "ask", reason: `model gave no answer: ${result.error}` };
           break;
         }
@@ -1078,7 +1166,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         finish("allow", stage);
         return undefined;
       }
-      if (!chain.length) verdict = { ...verdict, action: "ask" };
+      if (!chain.length) {
+        askSource = isStage3Manual() ? "[Stage 3 manual]" : "[Stage 1 confirm]";
+        verdict = { ...verdict, action: "ask" };
+      }
     }
 
     if (toLlm) {
@@ -1087,13 +1178,15 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const actionFiles = verdict.files?.length ? fileContents(verdict.files) : undefined;
       const items = transcriptItems(branch, llm, { tool: event.toolName, input, id: event.toolCallId, files: actionFiles }, decided);
       const decision = await decideWithLlm(config, items, ctx.signal, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>);
-      Object.assign(entry, { model: llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined), llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined } });
+      const activeLlmName = llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+      Object.assign(entry, { model: activeLlmName, llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined, ms: decision.ms } });
 
       if ("error" in decision) {
         entry.llmError = decision.error;
         // Claude Code's iron gate: with no answer the call is held back, not waved through. Without
         // a UI an ask would fall to `withoutUi`, and a non-answer is easier to cause than an allow.
         if (llm.onNoAnswer === "ask" && ctx.hasUI) {
+          askSource = `[Stage 3 ${activeLlmName} unavailable]`;
           verdict = { ...verdict, action: "ask", reason: `the decider gave no answer (${decision.error})` };
         } else {
           counts.blocked++;
@@ -1120,6 +1213,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
           if (ctx.hasUI) ctx.ui.notify(`Auto mode blocked ${event.toolName}: ${decision.category ?? decision.reason}`, "warning");
           return { block: true, reason: denyMessage(decision.reason) };
         }
+        askSource = `[Stage 3 ${activeLlmName} flagged]`;
         const why = exhausted ? `${decision.reason} (${denials.consecutive} denials in a row, ${denials.total} this session)` : decision.reason;
         verdict = { ...verdict, action: "ask", reason: why };
       } else {
@@ -1161,7 +1255,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
 
     counts.asked++;
     // While the config file is ignored every prompt says so, since the defaults decide differently.
-    const title = `Auto mode: allow ${event.toolName}?\n${verdict.reason}\n\n${clip(subject, 1200)}${configError ? `\n\n${configError}` : ""}`;
+    const heading = `Auto mode: allow ${event.toolName}?${askSource ? ` ${askSource}` : ""}`;
+    const title = `${heading}\n${verdict.reason}\n\n${clip(subject, 1200)}${configError ? `\n\n${configError}` : ""}`;
     // The same choices whatever asked: this call once, this exact call for the session, Block,
     // and then the wider one, for a command's pattern or a folder outside the working directory.
     // The wider choice can also be saved to the config file, except a pattern that came from an
@@ -1171,11 +1266,23 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     const wider = covers ? `Allow ${covers} for this session` : undefined;
     const always = covers && !verdict.fromAsk ? `Always allow ${covers}` : undefined;
     const choices = ["Allow once", "Allow for this session", "Block", ...(wider ? [wider] : []), ...(always ? [always] : [])];
-    // An unattended session would sit here until someone answers, so a prompt nobody answers in
-    // `promptTimeoutMs` counts as a Block. Pi's own `timeout` draws the countdown and dismisses
-    // the dialog; this signal is what tells a timeout from a dismiss, since both leave no answer.
+    // An unattended prompt blocks at its deadline. Start the clock only when it reaches the front of the queue.
     let timedOut = false;
-    const answer = prompts.then(() => {
+    let cancelled = false;
+    const answer = prompts.then(async () => {
+      if (ctx.mode === "tui") {
+        if (ctx.signal?.aborted) {
+          cancelled = true;
+          return undefined;
+        }
+        const { showApprovalPrompt } = await import("./approval-prompt.ts");
+        const details = `${covers ? `Approval scope: ${covers}\n` : ""}${verdict.reason}\n\n${subject}${configError ? `\n\n${configError}` : ""}`;
+        const result = await showApprovalPrompt(ctx, { title: heading, details, choices, timeoutMs: config.promptTimeoutMs });
+        timedOut = result.kind === "timeout";
+        cancelled = result.kind === "cancelled";
+        return result.kind === "choice" ? result.choice : undefined;
+      }
+      // Keep the native selector and timeout metadata for non-TUI hosts.
       if (!config.promptTimeoutMs) return ctx.ui.select(title, choices, { signal: ctx.signal });
       const controller = new AbortController();
       ctx.signal?.addEventListener("abort", () => controller.abort(), { once: true });
@@ -1194,6 +1301,12 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       finish("block", "timeout");
       if (ctx.hasUI) ctx.ui.notify(`Auto mode blocked ${event.toolName}: no answer in ${afterTimeout(config)}`, "warning");
       return { block: true, reason: `The confirm prompt got no answer in ${afterTimeout(config)}, so it was treated as a block. Do not retry it or work around it. Tell the user and ask how to proceed.` };
+    }
+    if (cancelled) {
+      counts.blocked++;
+      held("rejected-by-user");
+      finish("block", "cancelled");
+      return { block: true, reason: "The approval prompt was cancelled. Do not run this tool call without approval." };
     }
     // A dismissed prompt leaves no choice, which is neither of the two wider ones even when
     // nothing wider could be offered, so the absent choice is ruled out first.
@@ -1230,14 +1343,21 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     const home = (text: string) => text.replaceAll(HOME, "~");
     const some = (pairs: [number, string][]) => pairs.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(", ");
     const bands = (stage: Scorer, last: boolean) => {
-      const { allowBelow, askAbove } = config[stage];
-      return last || allowBelow >= askAbove ? `allow < ${askAbove}, ask >= ${askAbove}` : `allow < ${allowBelow}, next ${allowBelow}-${askAbove}, ask >= ${askAbove}`;
+      const { allowBelow, askAbove, hardAskAbove } = config[stage];
+      if (last) return `allow < ${askAbove}, ask >= ${askAbove}`;
+      const upper = hardAskAbove ?? askAbove;
+      if (allowBelow >= upper) return `allow < ${upper}, ask >= ${upper}`;
+      return hardAskAbove !== undefined
+        ? `allow < ${allowBelow}, llm ${allowBelow}-${upper}, ask >= ${upper}`
+        : `allow < ${allowBelow}, next ${allowBelow}-${upper}, ask >= ${upper}`;
     };
+    const deciders = activeDecider();
     const describe = async (stage: Decider, i: number) => {
       const label = `${i + 2}. ${stage === "llm" ? "LLM" : stage === "command" ? "Command" : "Classifier"}:`;
-      const last = i === config.decider.length - 1;
+      const last = i === deciders.length - 1;
       if (stage === "llm") {
         const notes = [llm.twoStage ? "two-stage" : "one stage", `thinking:${llm.thinkingLevel}`];
+        if (llm.promptPreset && llm.promptPreset !== "full") notes.push(`preset:${llm.promptPreset}`);
         if (llm.onBlock === "ask") notes.push("asks instead of blocking");
         if (llm.onNoAnswer === "ask") notes.push("asks when it has no answer");
         return row(label, `${llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined)}, via Pi (${notes.join(", ")})`);
@@ -1247,6 +1367,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const where = classifier.provider ? `${classifier.provider}/${classifier.model}, via Pi` : `${classifier.endpoint}, ${(await health(config, 500)) ? "up" : "down"}`;
       return row(label, `${where} (${bands(stage, last)}${extra.length ? `, extra: ${extra.join(", ")}` : ""})`);
     };
+    const manualRow =
+      isStage3Manual() && config.decider.includes("llm")
+        ? [row(`${deciders.length + 2}. LLM (manual):`, "skipped, asks you directly (/automode-classifier stage3 auto)")]
+        : [];
     const { deny, ask, classify, allow } = rules.ui;
     const headless = config.withoutUi.rules;
     const noUi = `asks ${config.withoutUi.onAsk === "allow" ? "run" : "blocked"}${headless.deny.length || headless.allow.length ? ` + ${some([[headless.deny.length, "deny"], [headless.allow.length, "allow"]])} rules` : ""}`;
@@ -1255,7 +1379,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       `Auto mode: ${enabled ? "on" : "OFF for this session   (turn on: /automode-classifier on)"}`,
       ...(configError ? [`Config error: ${home(configError)}`] : []),
       row("1. Rules:", `${yours} (no UI: ${noUi}, prompts: ${config.promptTimeoutMs ? `block after ${afterTimeout(config)}` : "wait forever"})`),
-      ...(config.decider.length ? await Promise.all(config.decider.map(describe)) : [row("2. Decider:", "none, classify verdicts ask you")]),
+      ...(deciders.length ? await Promise.all(deciders.map(describe)) : !isStage3Manual() ? [row("2. Decider:", "none, classify verdicts ask you")] : []),
+      ...manualRow,
       "",
       row("Session:", `${counts.rule} allowed by rule, ${counts.model} by model, ${counts.asked} asked, ${counts.blocked} blocked${denials.total ? `, ${denials.total} LLM denials (${denials.consecutive} in a row)` : ""}`),
       row("Config:", `${home(CONFIG_FILE)}${fs.existsSync(CONFIG_FILE) ? "" : " (not present, defaults in use)"}`),
@@ -1263,13 +1388,189 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     ].join("\n");
   };
 
+  const registryModels = (ctx: ExtensionContext): { provider: string; id: string }[] => {
+    const reg = ctx.modelRegistry as unknown as {
+      getAvailable?: () => { provider: string; id: string }[];
+      getAll?: () => { provider: string; id: string }[];
+    };
+    const list = reg?.getAvailable?.() ?? reg?.getAll?.() ?? [];
+    return Array.isArray(list) ? list : [];
+  };
+
+  const readEnabledModels = (): string[] => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(AGENT_DIR, "settings.json"), "utf8")) as { enabledModels?: unknown };
+      return Array.isArray(raw?.enabledModels) ? raw.enabledModels.filter((m): m is string => typeof m === "string" && m.includes("/")) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const modelCompletionList = (): string[] => {
+    const active = config.llm.provider && config.llm.model ? `${config.llm.provider}/${config.llm.model}` : "";
+    const preferred = ["opendesign/claude-haiku-5.5", "google/gemini-3.5-flash-lite"];
+    const pool = [...new Set([...cachedRegistryModels, ...readEnabledModels(), ...preferred])];
+    return [...new Set([...(active ? [active] : []), ...preferred.filter((m) => pool.includes(m)), ...pool])];
+  };
+
   pi.registerCommand("automode-classifier", {
-    description: "Auto mode guard: status | on | off",
-    getArgumentCompletions: (prefix) => ["status", "on", "off"].filter((a) => a.startsWith(prefix)).map((a) => ({ value: a, label: a })),
+    description: "Auto mode guard: status | stage3 [auto|manual] | model [provider/model-id|session] | on | off",
+    getArgumentCompletions: (prefix) => {
+      const hasTrailingSpace = /\s$/.test(prefix);
+      const tokens = prefix.trim().split(/\s+/).filter(Boolean);
+
+      if (tokens.length === 0 || (tokens.length === 1 && !hasTrailingSpace)) {
+        const needle = (tokens[0] ?? "").toLowerCase();
+        const sub = [
+          { cmd: "status", value: "status", description: "Show stage states, thresholds, and Stage 3 model" },
+          { cmd: "stage3", value: "stage3 ", description: "Switch Stage 3 mode: auto (cloud LLM) / manual (ask user)" },
+          { cmd: "model", value: "model ", description: "Switch or save the Stage 3 LLM model" },
+          { cmd: "on", value: "on", description: "Enable auto mode guard for this session" },
+          { cmd: "off", value: "off", description: "Pause auto mode guard for this session" },
+        ];
+        const items = sub
+          .filter((a) => a.cmd.startsWith(needle))
+          .map(({ value, cmd, description }) => ({ value, label: cmd, description }));
+        return items.length ? items : null;
+      }
+
+      const cmd = tokens[0];
+      if (cmd !== "model" && cmd !== "stage3") return null;
+
+      const rest = tokens.slice(1);
+      const cur = hasTrailingSpace ? "" : (rest.at(-1) ?? "");
+      const completed = hasTrailingSpace ? rest : rest.slice(0, -1);
+      const hasSessionFlag = completed.includes("--session");
+      const completedSpec = completed.find((t) => !t.startsWith("-"));
+
+      if (completedSpec) {
+        if (!hasSessionFlag && "--session".startsWith(cur.toLowerCase())) {
+          return [{ value: `${cmd} ${completedSpec} --session`, label: "--session", description: "Apply to this session only (do not write config.json)" }];
+        }
+        return null;
+      }
+
+      if (!hasSessionFlag && cur.startsWith("-")) {
+        return "--session".startsWith(cur.toLowerCase())
+          ? [{ value: `${cmd} --session `, label: "--session", description: "Apply to this session only (do not write config.json)" }]
+          : null;
+      }
+
+      const needle = cur.toLowerCase();
+      const prefixArgs = hasSessionFlag ? `${cmd} --session ` : `${cmd} `;
+
+      if (cmd === "stage3") {
+        const curMode = isStage3Manual() ? "manual" : "auto";
+        const modes = [
+          { key: "auto", description: `Run Stage 3 cloud LLM review${curMode === "auto" ? " (current)" : ""}` },
+          { key: "manual", description: `Skip Stage 3 LLM and prompt you directly${curMode === "manual" ? " (current)" : ""}` },
+        ];
+        const items = modes
+          .filter((m) => m.key.startsWith(needle))
+          .map(({ key, description }) => ({ value: `${prefixArgs}${key}`, label: key, description }));
+        return items.length ? items : null;
+      }
+
+      const current = llmName(config.llm);
+      const candidates = [
+        { key: "session", description: current === "session model" ? "Follow current session model (current)" : "Follow current session model" },
+        ...modelCompletionList().map((m) => ({ key: m, description: m === current ? "Current Stage 3 model (current)" : undefined })),
+      ];
+      const matches = candidates.filter((c) => c.key.toLowerCase().includes(needle));
+      matches.sort((a, b) => {
+        const aStarts = a.key.toLowerCase().startsWith(needle) ? 0 : 1;
+        const bStarts = b.key.toLowerCase().startsWith(needle) ? 0 : 1;
+        return aStarts - bStarts;
+      });
+      return matches.length
+        ? matches.map(({ key, description }) => ({
+            value: `${prefixArgs}${key}`,
+            label: key,
+            ...(description ? { description } : {}),
+          }))
+        : null;
+    },
     handler: async (args, ctx: ExtensionContext) => {
       const arg = args.trim();
-      if (arg === "on" || arg === "off") enabled = arg === "on";
-      else if (arg && arg !== "status") return ctx.ui.notify("Usage: /automode-classifier status | on | off", "warning");
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const head = parts[0] ?? "";
+      const switchStage3Mode = async (modeParts: string[]) => {
+        const sessionOnly = modeParts.includes("--session");
+        let spec = modeParts.find((p) => p !== "--session");
+        const curMode = isStage3Manual() ? "manual" : "auto";
+        if (!spec) {
+          if (!ctx.hasUI) return ctx.ui?.notify?.(`Stage 3 mode: ${curMode}`, "info");
+          const options = [
+            "auto (run Stage 3 cloud LLM review)",
+            "manual (skip Stage 3 LLM and ask directly)",
+          ];
+          const picked = await ctx.ui.select(`Stage 3 mode (current: ${curMode})`, options);
+          if (!picked) return;
+          spec = picked.startsWith("manual") ? "manual" : "auto";
+        }
+        if (spec !== "auto" && spec !== "manual") {
+          return ctx.ui.notify("Usage: /automode-classifier stage3 <auto|manual> [--session]", "warning");
+        }
+        config.llm.mode = spec;
+        const err = sessionOnly ? undefined : saveLlmToConfig({ mode: spec });
+        const desc = spec === "manual" ? "manual (ask directly)" : "auto (cloud LLM)";
+        ctx.ui.notify(
+          err ? `Stage 3 switched for this session to ${desc} (not saved: ${err})` : `Stage 3 mode set to ${desc}${sessionOnly ? " (session only)" : " (saved)"}`,
+          err ? "warning" : "info",
+        );
+      };
+
+      if (arg === "on" || arg === "off") {
+        enabled = arg === "on";
+        if (!enabled) commandScoreCache.clear();
+      } else if (head === "stage3" || head === "auto" || head === "manual") {
+        await switchStage3Mode(head === "stage3" ? parts.slice(1) : parts);
+        return;
+      } else if (arg === "model" || arg.startsWith("model ")) {
+        const modelParts = parts.slice(1);
+        const sessionOnly = modelParts.includes("--session");
+        let spec = modelParts.find((p) => p !== "--session");
+        if (!spec) {
+          if (!ctx.hasUI) {
+            const cur = llmName(config.llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+            return ctx.ui?.notify?.(`Stage 3 model: ${cur}`, "info");
+          }
+          const current = llmName(config.llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+          const available = registryModels(ctx).map((m) => `${m.provider}/${m.id}`);
+          const preferred = ["opendesign/claude-haiku-5.5", "google/gemini-3.5-flash-lite", "opendesign/deepseek-v4.1-flash"];
+          const ordered = [...new Set([...preferred.filter((m) => available.includes(m)), ...available])];
+          const options = ["session (follow session model)", ...ordered];
+          const picked = await ctx.ui.select(`Stage 3 LLM model (current: ${current})`, options);
+          if (!picked) return;
+          spec = picked.startsWith("session ") ? "session" : picked;
+        }
+        let nextProvider = "";
+        let nextModel = "";
+        if (spec !== "session") {
+          const slash = spec.indexOf("/");
+          if (slash <= 0 || slash === spec.length - 1) {
+            return ctx.ui.notify("Usage: /automode-classifier model <provider/model-id|session> [--session]", "warning");
+          }
+          nextProvider = spec.slice(0, slash);
+          nextModel = spec.slice(slash + 1);
+          const reg = ctx.modelRegistry as unknown as ChatRegistry | undefined;
+          if (!reg?.find(nextProvider, nextModel)) {
+            return ctx.ui.notify(`pi-automode-classifier: Pi has no model ${nextProvider}/${nextModel}`, "warning");
+          }
+        }
+        config.llm.provider = nextProvider;
+        config.llm.model = nextModel;
+        config.llm.name = "";
+        const err = sessionOnly ? undefined : saveLlmToConfig({ provider: nextProvider, model: nextModel });
+        const label = nextProvider ? `${nextProvider}/${nextModel}` : "session model";
+        ctx.ui.notify(
+          err ? `Stage 3 model switched for this session to ${label} (not saved: ${err})` : `Stage 3 model set to ${label}${sessionOnly ? " (session only)" : " (saved)"}`,
+          err ? "warning" : "info",
+        );
+        return;
+      } else if (arg && arg !== "status") {
+        return ctx.ui.notify("Usage: /automode-classifier status | stage3 [auto|manual] | model [provider/model-id|session] | on | off", "warning");
+      }
       ctx.ui.notify(await statusText(ctx), enabled && !configError ? "info" : "warning");
     },
   });

@@ -64,7 +64,13 @@ fs.mkdirSync(out, { recursive: true });
 
 const pi = await import("@earendil-works/pi-coding-agent").catch(() => {
   const cli = fs.realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim());
-  return import(path.join(cli.slice(0, cli.indexOf("/dist/")), "dist/index.js"));
+  const managedVerFile = path.join(os.homedir(), ".pi/agent/install/current-version");
+  if (cli.includes("/dist/")) return import(path.join(cli.slice(0, cli.indexOf("/dist/")), "dist/index.js"));
+  if (fs.existsSync(managedVerFile)) {
+    const ver = fs.readFileSync(managedVerFile, "utf8").trim();
+    return import(path.join(os.homedir(), ".pi/agent/install/releases", ver, "node_modules/@earendil-works/pi-coding-agent/dist/index.js"));
+  }
+  throw new Error(`Cannot locate @earendil-works/pi-coding-agent from ${cli}`);
 });
 const registry = new pi.ModelRegistry(await pi.ModelRuntime.create());
 

@@ -1,5 +1,17 @@
 # pi-automode-classifier
 
+> Forked from [`deepu105/pi-automode-classifier`](https://github.com/deepu105/pi-automode-classifier) (MIT).
+>
+> Additions in this fork:
+> - **3-stage score thresholds & `hardAskAbove`**: Escalates mid-score classifier calls to Stage 3 LLM while prompting directly above `hardAskAbove`.
+> - **Stage 3 `auto` / `manual` toggle & `/automode-classifier model` picker**: Supports `--session` overrides and tab completion.
+> - **`pi-local` prompt preset & `automode-rules.pi.json`**: Adds Pi-tuned rules and custom approval dialog rendering (`approval-prompt.ts`).
+>
+> Install from this fork:
+> ```bash
+> pi install git:github.com/formlesselephant/pi-automode-classifier
+> ```
+
 An auto mode plugin for the [Pi](https://pi.dev) coding agent, in the style of [Claude Code's auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode). It decides for each tool call whether the call runs, asks you, or is blocked. It does that in up to three stages. Each stage settles the calls it is sure about and passes the rest on:
 
 | Stage | What judges the call | What it sees | Time per call |

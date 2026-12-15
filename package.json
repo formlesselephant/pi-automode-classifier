@@ -15,18 +15,20 @@
   "author": "Deepu K Sasidharan",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepu105/pi-automode-classifier.git"
+    "url": "git+https://github.com/formlesselephant/pi-automode-classifier.git"
   },
-  "homepage": "https://github.com/deepu105/pi-automode-classifier#readme",
+  "homepage": "https://github.com/formlesselephant/pi-automode-classifier#readme",
   "bugs": {
-    "url": "https://github.com/deepu105/pi-automode-classifier/issues"
+    "url": "https://github.com/formlesselephant/pi-automode-classifier/issues"
   },
   "type": "module",
   "files": [
     "index.ts",
+    "approval-prompt.ts",
     "rules.ts",
     "automode.ts",
     "automode-rules.json",
+    "automode-rules.pi.json",
     "config.example.jsonc",
     "systemd",
     "lancet",

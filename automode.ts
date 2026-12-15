@@ -17,12 +17,30 @@
 // understand import attributes.
 import fs from "node:fs";
 
-const rulesFile = JSON.parse(fs.readFileSync(new URL("./automode-rules.json", import.meta.url), "utf8")) as {
+type RuleFileShape = {
   environment: string[];
   hardDeny: string[];
   softDeny: string[];
   allow: string[];
 };
+
+const readRuleFile = (name: string): LlmRules => {
+  const raw = JSON.parse(fs.readFileSync(new URL(name, import.meta.url), "utf8")) as RuleFileShape;
+  return {
+    environment: raw.environment,
+    hardDeny: raw.hardDeny,
+    softDeny: raw.softDeny,
+    allow: raw.allow,
+  };
+};
+
+const rulesFile = readRuleFile("./automode-rules.json");
+let piLocalRules: LlmRules | undefined;
+export type PromptPreset = "full" | "pi-local";
+export const rulesForPreset = (preset: PromptPreset = "full"): LlmRules =>
+  preset === "pi-local" ? (piLocalRules ??= readRuleFile("./automode-rules.pi.json")) : DEFAULT_RULES;
+
+export type LlmMode = "auto" | "manual";
 
 export interface LlmConfig {
   // Pi provider id and model id. Both empty means the model of the current session; a model
@@ -68,6 +86,10 @@ export interface LlmConfig {
     includeAssistantText: boolean;
     includeToolResults: boolean;
   };
+  // Stage 3 mode: "auto" runs the chat LLM; "manual" skips the LLM and prompts the human directly.
+  mode?: LlmMode;
+  // Built-in prompt rule preset: "full" (Claude Code defaults) or "pi-local" (trimmed for local Pi).
+  promptPreset?: PromptPreset;
   // Rule lists of the prompt. "$defaults" keeps the built-in list at that position.
   prompt: LlmRules;
 }
@@ -95,6 +117,7 @@ export const DEFAULT_LLM: LlmConfig = {
     includeAssistantText: false,
     includeToolResults: false,
   },
+  promptPreset: "full",
   prompt: { environment: ["$defaults"], hardDeny: ["$defaults"], softDeny: ["$defaults"], allow: ["$defaults"] },
 };
 
