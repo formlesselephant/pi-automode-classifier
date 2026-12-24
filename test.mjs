@@ -574,7 +574,7 @@ fs.rmSync(linked, { recursive: true });
 const handlers = {};
 extension(
   { on: (name, handler) => (handlers[name] = handler), registerCommand: () => {} },
-  { log: false, decider: ["classifier"], rules: { ...DEFAULTS.rules, ask: ["niri msg output *"], allow: ["git push origin *"] }, guardedPaths: ["~/guarded-by-config"] },
+  { enabled: true, log: false, decider: ["classifier"], rules: { ...DEFAULTS.rules, ask: ["niri msg output *"], allow: ["git push origin *"] }, guardedPaths: ["~/guarded-by-config"] },
 );
 const answers = [];
 const offered = [];
@@ -644,7 +644,7 @@ fs.rmSync(worktree, { recursive: true });
 {
   // A prompt nobody answers is a Block after promptTimeoutMs, so an unattended session moves on.
   const h = {};
-  extension({ on: (name, handler) => (h[name] = handler), registerCommand: () => {} }, { log: false, decider: [], promptTimeoutMs: 80, rules: { ...DEFAULTS.rules, ask: ["niri msg output *"] } });
+  extension({ on: (name, handler) => (h[name] = handler), registerCommand: () => {} }, { enabled: true, log: false, decider: [], promptTimeoutMs: 80, rules: { ...DEFAULTS.rules, ask: ["niri msg output *"] } });
   // A prompt that never gets an answer and only closes when the signal the handler hands Pi aborts.
   const silent = { notify: () => {}, select: (title, options, opts) => new Promise((resolve) => opts.signal.addEventListener("abort", () => resolve(undefined))) };
   const started = Date.now();
@@ -653,13 +653,13 @@ fs.rmSync(worktree, { recursive: true });
   check("x", { action: res?.block && waited >= 75 && /no answer/.test(res.reason) ? "x" : `blocked=${Boolean(res?.block)} after ${waited}ms` }, "handler: a prompt nobody answers blocks after promptTimeoutMs");
   // With the timeout off the same prompt waits for the answer, however long it takes.
   const h2 = {};
-  extension({ on: (name, handler) => (h2[name] = handler), registerCommand: () => {} }, { log: false, decider: [], promptTimeoutMs: 0, rules: { ...DEFAULTS.rules, ask: ["niri msg output *"] } });
+  extension({ on: (name, handler) => (h2[name] = handler), registerCommand: () => {} }, { enabled: true, log: false, decider: [], promptTimeoutMs: 0, rules: { ...DEFAULTS.rules, ask: ["niri msg output *"] } });
   const slow = { notify: () => {}, select: async () => (await new Promise((done) => setTimeout(done, 150)), "Allow once") };
   const late = await h2.tool_call({ toolName: "bash", input: { command: "niri msg output eDP-1 off" } }, { cwd: project, hasUI: true, ui: slow });
   check("x", { action: late?.block ? "blocked" : "x" }, "handler: promptTimeoutMs 0 waits for the answer");
   // A prompt the user closes by hand (Escape, no answer, no timeout) keeps the user-block reason.
   const h3 = {};
-  extension({ on: (name, handler) => (h3[name] = handler), registerCommand: () => {} }, { log: false, decider: [], promptTimeoutMs: 60000, rules: { ...DEFAULTS.rules, ask: ["niri msg output *"] } });
+  extension({ on: (name, handler) => (h3[name] = handler), registerCommand: () => {} }, { enabled: true, log: false, decider: [], promptTimeoutMs: 60000, rules: { ...DEFAULTS.rules, ask: ["niri msg output *"] } });
   const closed = { notify: () => {}, select: async () => undefined };
   const dismissed = await h3.tool_call({ toolName: "bash", input: { command: "niri msg output eDP-1 off" } }, { cwd: project, hasUI: true, ui: closed });
   check("x", { action: dismissed?.block && /The user blocked this/.test(dismissed.reason) && !/no answer/.test(dismissed.reason) ? "x" : JSON.stringify(dismissed) }, "handler: a dismissed prompt is a user block, not a timeout");
@@ -668,7 +668,7 @@ fs.rmSync(worktree, { recursive: true });
 {
   // A command allowed for the session asks again once the same text runs a download.
   const h = {};
-  extension({ on: (name, handler) => (h[name] = handler), registerCommand: () => {} }, { log: false, decider: [] });
+  extension({ on: (name, handler) => (h[name] = handler), registerCommand: () => {} }, { enabled: true, log: false, decider: [] });
   const seen = [];
   const pick = { notify: () => {}, select: async (title, options) => (seen.push(options), seen.length === 1 ? options.find((o) => o.endsWith("for this session")) : "Block") };
   const call = async (command) => Boolean((await h.tool_call({ toolName: "bash", input: { command } }, { cwd: project, hasUI: true, ui: pick }))?.block);
@@ -694,7 +694,7 @@ fs.rmSync(worktree, { recursive: true });
 }
 const allowing = {};
 const headlessAllow = { withoutUi: { ...DEFAULTS.withoutUi, onAsk: "allow" } };
-extension({ on: (name, handler) => (allowing[name] = handler), registerCommand: () => {} }, { log: false, decider: ["classifier"], ...headlessAllow, rules: { ...DEFAULTS.rules, allow: ["sudo -n true"] } });
+extension({ on: (name, handler) => (allowing[name] = handler), registerCommand: () => {} }, { enabled: true, log: false, decider: ["classifier"], ...headlessAllow, rules: { ...DEFAULTS.rules, allow: ["sudo -n true"] } });
 const headless = async (toolName, input) => Boolean((await allowing.tool_call({ toolName, input }, { cwd: project, hasUI: false, ui }))?.block);
 check("x", { action: !(await headless("bash", { command: "git push" })) && (await headless("bash", { command: "rm -rf /" })) ? "x" : "bad" }, 'handler: withoutUi "allow" runs asks and still blocks denies');
 for (const [label, toolName, input] of [
@@ -711,7 +711,7 @@ check("x", { action: !(await headless("bash", { command: "sudo -n true" })) ? "x
   const h = {};
   extension(
     { on: (name, handler) => (h[name] = handler), registerCommand: () => {} },
-    { log: false, decider: ["classifier"], rules: { ...DEFAULTS.rules, allow: ["gh pr view *"] }, withoutUi: { onAsk: "block", rules: { allow: ["sudo -n true", "git push origin feat/*"], deny: ["gh *"] } } },
+    { enabled: true, log: false, decider: ["classifier"], rules: { ...DEFAULTS.rules, allow: ["gh pr view *"] }, withoutUi: { onAsk: "block", rules: { allow: ["sudo -n true", "git push origin feat/*"], deny: ["gh *"] } } },
   );
   const blocked = async (command, hasUI, answer) => {
     if (answer) answers.push(answer);
@@ -762,7 +762,7 @@ loads("classifier command as one string", { command: { argv: "python classify.py
 
 // Prompt choices for a command the model flags: once, its pattern for the session, or always.
 const stubbed = {};
-extension({ on: (name, handler) => (stubbed[name] = handler), registerCommand: () => {} }, { log: false, decider: ["command"], command: viaProcess.command });
+extension({ on: (name, handler) => (stubbed[name] = handler), registerCommand: () => {} }, { enabled: true, log: false, decider: ["command"], command: viaProcess.command });
 const viaStub = async (want, label, toolName, input, answer) => {
   if (answer) answers.push(answer);
   const blocked = Boolean((await stubbed.tool_call({ toolName, input }, { cwd: project, hasUI: true, ui }))?.block);
@@ -801,7 +801,7 @@ stopClassifierProcess();
   const kept = fs.readFileSync(CONFIG_FILE, "utf8");
   fs.writeFileSync(CONFIG_FILE, JSON.stringify({ endpoint: "http://127.0.0.1:9", classifier: { model: "kev" } }));
   const old = {};
-  extension({ on: (name, handler) => (old[name] = handler), registerCommand: () => {} }, { log: false });
+  extension({ on: (name, handler) => (old[name] = handler), registerCommand: () => {} }, { enabled: true, log: false });
   answers.push("Block");
   const res = await old.tool_call({ toolName: "bash", input: { command: "mytool sync fine" } }, { cwd: project, hasUI: true, ui });
   check("x", { action: res?.block && titles.at(-1).includes("0.2 shape") && titles.at(-1).includes("endpoint is now classifier.endpoint") ? "x" : String(titles.at(-1)) }, "handler: a 0.2 config asks instead of deciding, and the prompt says why");
@@ -1013,7 +1013,7 @@ loads("llm rejects a timeout AbortSignal cannot take", { llm: { timeoutMs: 5e9 }
 // The handler with the chat decider in charge of classify verdicts.
 const llmHandler = (over, replies, top = {}) => {
   const handlers = {};
-  extension({ on: (name, handler) => (handlers[name] = handler), registerCommand: () => {} }, { ...llmConfig(over), ...top });
+  extension({ on: (name, handler) => (handlers[name] = handler), registerCommand: () => {} }, { ...llmConfig(over), enabled: true, ...top });
   const sent = [];
   const registry = stubRegistry(replies, sent);
   const ctx = { cwd: project, hasUI: true, ui, modelRegistry: registry, sessionManager: { getBranch: () => [{ message: { role: "user", content: "sync it" } }] }, model: { provider: "stub", id: "m" } };

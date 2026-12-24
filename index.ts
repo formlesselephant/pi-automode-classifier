@@ -145,7 +145,7 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
-  enabled: true,
+  enabled: false,
   log: true,
   rules: { deny: [], ask: [], classify: [], allow: [] },
   allowedPaths: [],
@@ -1051,14 +1051,27 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   // Tool calls of one message run in parallel; show one prompt at a time.
   let prompts: Promise<unknown> = Promise.resolve();
 
-  // Cached model IDs from Pi's registry for fast /automode-classifier model completion.
+  // Cached model IDs from Pi's registry for fast /automode model completion.
   let cachedRegistryModels: string[] = [];
+  let footerHandle: { requestRender(): void; dispose(): void } | undefined;
   const isStage3Manual = () => config.llm.mode === "manual";
   const activeDecider = () => (isStage3Manual() ? config.decider.filter((d) => d !== "llm") : config.decider);
+  const setEnabled = (next: boolean) => {
+    enabled = next;
+    if (!enabled) commandScoreCache.clear();
+    footerHandle?.requestRender();
+    return enabled;
+  };
 
   pi.on("session_start", async (_event, ctx) => {
     const foundModels = registryModels(ctx).map((m) => `${m.provider}/${m.id}`);
     if (foundModels.length) cachedRegistryModels = foundModels;
+    if (ctx.hasUI && ctx.mode === "tui" && typeof ctx.ui.setFooter === "function") {
+      const { installAutomodeFooter } = await import("./status-overlay.ts");
+      footerHandle?.dispose();
+      const getSessionThinking = () => (pi as unknown as { getThinkingLevel?: () => string }).getThinkingLevel?.() ?? "";
+      footerHandle = installAutomodeFooter(ctx, () => enabled, getSessionThinking);
+    }
     if (configError && ctx.hasUI) ctx.ui.notify(`pi-automode-classifier: ${configError}`, "warning");
     // Warm the local LANCET process asynchronously so the first classified command avoids cold ONNX load.
     if (enabled && config.decider.includes("command") && config.command.warmOnStart !== false && config.command.argv.length) {
@@ -1074,7 +1087,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       void decideWithLlm(config, warm, undefined, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>).catch(() => undefined);
     }
   });
-  pi.on("session_shutdown", async () => stopClassifierProcess());
+  pi.on("session_shutdown", async () => {
+    footerHandle?.dispose();
+    footerHandle = undefined;
+    stopClassifierProcess();
+  });
 
   pi.on("tool_call", async (event, ctx) => {
     if (!enabled) return undefined;
@@ -1413,9 +1430,145 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     return [...new Set([...(active ? [active] : []), ...preferred.filter((m) => pool.includes(m)), ...pool])];
   };
 
-  pi.registerCommand("automode-classifier", {
-    description: "Auto mode guard: status | stage3 [auto|manual] | model [provider/model-id|session] | on | off",
-    getArgumentCompletions: (prefix) => {
+  const THINKING_LEVELS: LlmConfig["thinkingLevel"][] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+  const resolveStage3CatalogModel = (ctx: ExtensionContext): Record<string, unknown> | undefined => {
+    const reg = ctx.modelRegistry as unknown as ChatRegistry | undefined;
+    if (!config.llm.provider && !config.llm.model) return ctx.model as unknown as Record<string, unknown> | undefined;
+    const prov = config.llm.provider || String(ctx.model?.provider ?? "");
+    return reg?.find(prov, config.llm.model) as Record<string, unknown> | undefined;
+  };
+
+  const getStatusSnapshot = async (ctx: ExtensionContext) => {
+    const { llm, classifier, command } = config;
+    const home = (text: string) => text.replaceAll(HOME, "~");
+    const some = (pairs: [number, string][]) => pairs.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(", ");
+    const bands = (stage: Scorer, last: boolean) => {
+      const { allowBelow, askAbove, hardAskAbove } = config[stage];
+      if (last) return `allow < ${askAbove}, ask >= ${askAbove}`;
+      const upper = hardAskAbove ?? askAbove;
+      if (allowBelow >= upper) return `allow < ${upper}, ask >= ${upper}`;
+      return hardAskAbove !== undefined
+        ? `allow < ${allowBelow}, llm ${allowBelow}-${upper}, ask >= ${upper}`
+        : `allow < ${allowBelow}, next ${allowBelow}-${upper}, ask >= ${upper}`;
+    };
+    const deciders = activeDecider();
+    const describe = async (stage: Decider, i: number) => {
+      const label = `${i + 2}. ${stage === "llm" ? "LLM" : stage === "command" ? "Command" : "Classifier"}`;
+      const last = i === deciders.length - 1;
+      if (stage === "llm") {
+        const notes = [llm.twoStage ? "two-stage" : "one stage", `thinking: ${llm.thinkingLevel}`];
+        if (llm.promptPreset && llm.promptPreset !== "full") notes.push(`preset: ${llm.promptPreset}`);
+        if (llm.onBlock === "ask") notes.push("asks instead of blocking");
+        if (llm.onNoAnswer === "ask") notes.push("asks when it has no answer");
+        return { label, text: `${llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined)}, via Pi (${notes.join(", ")})` };
+      }
+      if (stage === "command") return { label, text: `${home(command.argv.join(" "))}, ${classifierProcess ? "running" : "not running"} (${bands(stage, last)})` };
+      const extra = Object.keys(classifier.extraQuestions);
+      const where = classifier.provider ? `${classifier.provider}/${classifier.model}, via Pi` : `${classifier.endpoint}, ${(await health(config, 500)) ? "up" : "down"}`;
+      return { label, text: `${where} (${bands(stage, last)}${extra.length ? `, extra: ${extra.join(", ")}` : ""})` };
+    };
+    const deciderRows = deciders.length
+      ? await Promise.all(deciders.map(describe))
+      : !isStage3Manual()
+        ? [{ label: "2. Decider", text: "none, classify verdicts ask you" }]
+        : [];
+    if (isStage3Manual() && config.decider.includes("llm")) {
+      deciderRows.push({ label: `${deciders.length + 2}. LLM (manual)`, text: "skipped, asks you directly (/automode stage3 auto)" });
+    }
+    const { deny, ask, classify, allow } = rules.ui;
+    const headless = config.withoutUi.rules;
+    const noUi = `asks ${config.withoutUi.onAsk === "allow" ? "run" : "blocked"}${headless.deny.length || headless.allow.length ? ` + ${some([[headless.deny.length, "deny"], [headless.allow.length, "allow"]])} rules` : ""}`;
+    const yours = some([[deny.length, "deny"], [ask.length, "ask"], [classify.length, "classify"], [allow.length, "allow"], [allowedPaths.length, "allowed paths"]]) || "none";
+    const stage3ModelLabel =
+      llm.provider && llm.model
+        ? `(${llm.provider}) ${llm.model}`
+        : llm.model
+          ? ctx.model?.provider
+            ? `(${ctx.model.provider}) ${llm.model}`
+            : llm.model
+          : ctx.model
+            ? `(${ctx.model.provider}) ${ctx.model.id} (session)`
+            : "session model";
+    const stage3ModelShort = llm.model || (ctx.model ? ctx.model.id : "session");
+    const pipelineSteps = [
+      "1. Rules",
+      ...deciders.map((d, i) => `${i + 2}. ${d === "llm" ? "LLM" : d === "command" ? "Command" : "Classifier"}`),
+      ...(isStage3Manual() && config.decider.includes("llm") ? ["Manual"] : []),
+    ];
+    const stage3Summary = isStage3Manual()
+      ? "manual (asks you directly)"
+      : !config.decider.includes("llm")
+        ? "disabled"
+        : `${llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined)} (${llm.twoStage ? "two-stage" : "one stage"}, thinking: ${llm.thinkingLevel})`;
+    return {
+      enabled,
+      configError: configError ? home(configError) : undefined,
+      rulesSummary: `${yours} (no UI: ${noUi}, prompts: ${config.promptTimeoutMs ? `block after ${afterTimeout(config)}` : "wait forever"})`,
+      deciders: deciderRows,
+      pipelineSummary: pipelineSteps.join(" → "),
+      stage3Summary,
+      stage3ModelLabel,
+      stage3ModelShort,
+      thinkingLevel: llm.thinkingLevel,
+      sessionSummary: `${counts.rule} allowed by rule, ${counts.model} by model, ${counts.asked} asked, ${counts.blocked} blocked${denials.total ? `, ${denials.total} LLM denials (${denials.consecutive} in a row)` : ""}`,
+      sessionCompact: `${counts.rule} rule · ${counts.model} model · ${counts.asked} asked · ${counts.blocked} blocked`,
+      configPath: `${home(CONFIG_FILE)}${fs.existsSync(CONFIG_FILE) ? "" : " (not present, defaults in use)"}`,
+      logPath: config.log ? home(LOG_FILE) : "off",
+    };
+  };
+
+  const pickStage3ModelOverlay = async (ctx: ExtensionContext) => {
+    const { chooseOverlayOption, clampThinkingLevelFor } = await import("./status-overlay.ts");
+    const available = registryModels(ctx).map((m) => `${m.provider}/${m.id}`);
+    const preferred = ["opendesign/claude-haiku-5.5", "google/gemini-3.5-flash-lite", "opendesign/deepseek-v4.1-flash"];
+    const ordered = [...new Set([...preferred.filter((m) => available.includes(m)), ...available])];
+    const options = ["session (follow session model)", ...ordered];
+    const currentSpec = config.llm.provider && config.llm.model ? `${config.llm.provider}/${config.llm.model}` : "";
+    const initialIndex = currentSpec ? Math.max(0, options.indexOf(currentSpec)) : 0;
+    const pickedIdx = await chooseOverlayOption(ctx, "Stage 3 Model", options, true, initialIndex);
+    if (pickedIdx === undefined) return;
+    const picked = options[pickedIdx];
+    const nextProvider = pickedIdx === 0 ? "" : picked.slice(0, picked.indexOf("/"));
+    const nextModel = pickedIdx === 0 ? "" : picked.slice(picked.indexOf("/") + 1);
+    config.llm.provider = nextProvider;
+    config.llm.model = nextModel;
+    config.llm.name = "";
+    const clamped = (await clampThinkingLevelFor(resolveStage3CatalogModel(ctx), config.llm.thinkingLevel)) as LlmConfig["thinkingLevel"];
+    config.llm.thinkingLevel = clamped;
+    const err = saveLlmToConfig({ provider: nextProvider, model: nextModel, thinkingLevel: clamped });
+    if (err) ctx.ui.notify(`pi-automode-classifier: ${err}`, "warning");
+  };
+
+  const pickStage3ThinkingOverlay = async (ctx: ExtensionContext) => {
+    const { chooseOverlayOption, supportedThinkingLevelsFor } = await import("./status-overlay.ts");
+    const levels = await supportedThinkingLevelsFor(resolveStage3CatalogModel(ctx));
+    const initialIndex = Math.max(0, levels.indexOf(config.llm.thinkingLevel));
+    const pickedIdx = await chooseOverlayOption(ctx, "Stage 3 Thinking", levels, false, initialIndex);
+    if (pickedIdx === undefined) return;
+    const nextLevel = levels[pickedIdx] as LlmConfig["thinkingLevel"];
+    config.llm.thinkingLevel = nextLevel;
+    const err = saveLlmToConfig({ thinkingLevel: nextLevel });
+    if (err) ctx.ui.notify(`pi-automode-classifier: ${err}`, "warning");
+  };
+
+  const openStatusOverlay = async (ctx: ExtensionContext, mode: "toggle" | "status") => {
+    const { showStatusOverlay } = await import("./status-overlay.ts");
+    await showStatusOverlay(ctx, {
+      mode,
+      autoCloseMs: mode === "toggle" ? 5000 : 0,
+      callbacks: {
+        getSnapshot: () => getStatusSnapshot(ctx),
+        onToggleEnabled: async () => setEnabled(!enabled),
+        onPickModel: pickStage3ModelOverlay,
+        onPickThinking: pickStage3ThinkingOverlay,
+      },
+    });
+  };
+
+  const automodeCommand = {
+    description: "Auto mode guard: status | on | off | stage3 [auto|manual] | model [provider/model-id|session] | thinking [level]",
+    getArgumentCompletions: (prefix: string) => {
       const hasTrailingSpace = /\s$/.test(prefix);
       const tokens = prefix.trim().split(/\s+/).filter(Boolean);
 
@@ -1423,10 +1576,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         const needle = (tokens[0] ?? "").toLowerCase();
         const sub = [
           { cmd: "status", value: "status", description: "Show stage states, thresholds, and Stage 3 model" },
-          { cmd: "stage3", value: "stage3 ", description: "Switch Stage 3 mode: auto (cloud LLM) / manual (ask user)" },
-          { cmd: "model", value: "model ", description: "Switch or save the Stage 3 LLM model" },
           { cmd: "on", value: "on", description: "Enable auto mode guard for this session" },
           { cmd: "off", value: "off", description: "Pause auto mode guard for this session" },
+          { cmd: "stage3", value: "stage3 ", description: "Switch Stage 3 mode: auto (cloud LLM) / manual (ask user)" },
+          { cmd: "model", value: "model ", description: "Switch or save the Stage 3 LLM model" },
+          { cmd: "thinking", value: "thinking ", description: "Set the Stage 3 LLM thinking level" },
         ];
         const items = sub
           .filter((a) => a.cmd.startsWith(needle))
@@ -1435,7 +1589,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       }
 
       const cmd = tokens[0];
-      if (cmd !== "model" && cmd !== "stage3") return null;
+      if (cmd !== "model" && cmd !== "stage3" && cmd !== "thinking") return null;
 
       const rest = tokens.slice(1);
       const cur = hasTrailingSpace ? "" : (rest.at(-1) ?? "");
@@ -1471,6 +1625,15 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         return items.length ? items : null;
       }
 
+      if (cmd === "thinking") {
+        const items = THINKING_LEVELS.filter((level) => level.startsWith(needle)).map((level) => ({
+          value: `${prefixArgs}${level}`,
+          label: level,
+          ...(level === config.llm.thinkingLevel ? { description: "Current Stage 3 thinking level" } : {}),
+        }));
+        return items.length ? items : null;
+      }
+
       const current = llmName(config.llm);
       const candidates = [
         { key: "session", description: current === "session model" ? "Follow current session model (current)" : "Follow current session model" },
@@ -1490,7 +1653,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
           }))
         : null;
     },
-    handler: async (args, ctx: ExtensionContext) => {
+    handler: async (args: string, ctx: ExtensionContext) => {
       const arg = args.trim();
       const parts = arg.split(/\s+/).filter(Boolean);
       const head = parts[0] ?? "";
@@ -1509,7 +1672,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
           spec = picked.startsWith("manual") ? "manual" : "auto";
         }
         if (spec !== "auto" && spec !== "manual") {
-          return ctx.ui.notify("Usage: /automode-classifier stage3 <auto|manual> [--session]", "warning");
+          return ctx.ui.notify("Usage: /automode stage3 <auto|manual> [--session]", "warning");
         }
         config.llm.mode = spec;
         const err = sessionOnly ? undefined : saveLlmToConfig({ mode: spec });
@@ -1521,10 +1684,34 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       };
 
       if (arg === "on" || arg === "off") {
-        enabled = arg === "on";
-        if (!enabled) commandScoreCache.clear();
+        setEnabled(arg === "on");
+        if (ctx.mode === "tui" && ctx.hasUI) {
+          await openStatusOverlay(ctx, "toggle");
+          return;
+        }
       } else if (head === "stage3" || head === "auto" || head === "manual") {
         await switchStage3Mode(head === "stage3" ? parts.slice(1) : parts);
+        return;
+      } else if (arg === "thinking" || arg.startsWith("thinking ")) {
+        const thinkingParts = parts.slice(1);
+        const sessionOnly = thinkingParts.includes("--session");
+        let spec = thinkingParts.find((p) => p !== "--session");
+        if (!spec) {
+          if (!ctx.hasUI) return ctx.ui?.notify?.(`Stage 3 thinking: ${config.llm.thinkingLevel}`, "info");
+          const picked = await ctx.ui.select(`Stage 3 thinking level (current: ${config.llm.thinkingLevel})`, [...THINKING_LEVELS]);
+          if (!picked) return;
+          spec = picked;
+        }
+        if (!THINKING_LEVELS.includes(spec as LlmConfig["thinkingLevel"])) {
+          return ctx.ui.notify(`Usage: /automode thinking <${THINKING_LEVELS.join("|")}> [--session]`, "warning");
+        }
+        const nextLevel = spec as LlmConfig["thinkingLevel"];
+        config.llm.thinkingLevel = nextLevel;
+        const err = sessionOnly ? undefined : saveLlmToConfig({ thinkingLevel: nextLevel });
+        ctx.ui.notify(
+          err ? `Stage 3 thinking switched for this session to ${nextLevel} (not saved: ${err})` : `Stage 3 thinking set to ${nextLevel}${sessionOnly ? " (session only)" : " (saved)"}`,
+          err ? "warning" : "info",
+        );
         return;
       } else if (arg === "model" || arg.startsWith("model ")) {
         const modelParts = parts.slice(1);
@@ -1549,7 +1736,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         if (spec !== "session") {
           const slash = spec.indexOf("/");
           if (slash <= 0 || slash === spec.length - 1) {
-            return ctx.ui.notify("Usage: /automode-classifier model <provider/model-id|session> [--session]", "warning");
+            return ctx.ui.notify("Usage: /automode model <provider/model-id|session> [--session]", "warning");
           }
           nextProvider = spec.slice(0, slash);
           nextModel = spec.slice(slash + 1);
@@ -1569,9 +1756,15 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         );
         return;
       } else if (arg && arg !== "status") {
-        return ctx.ui.notify("Usage: /automode-classifier status | stage3 [auto|manual] | model [provider/model-id|session] | on | off", "warning");
+        return ctx.ui.notify("Usage: /automode status | on | off | stage3 [auto|manual] | model [provider/model-id|session] | thinking [level]", "warning");
+      } else if (ctx.mode === "tui" && ctx.hasUI) {
+        await openStatusOverlay(ctx, "status");
+        return;
       }
       ctx.ui.notify(await statusText(ctx), enabled && !configError ? "info" : "warning");
     },
-  });
+  };
+
+  pi.registerCommand("automode-classifier", automodeCommand);
+  pi.registerCommand("automode", automodeCommand);
 }

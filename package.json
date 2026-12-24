@@ -25,6 +25,7 @@
   "files": [
     "index.ts",
     "approval-prompt.ts",
+    "status-overlay.ts",
     "rules.ts",
     "automode.ts",
     "automode-rules.json",

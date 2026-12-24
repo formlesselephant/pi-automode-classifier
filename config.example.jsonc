@@ -3,7 +3,7 @@
 // you leave out keeps its default. A config with any error is ignored as a whole.
 {
   // Starting state of each session. `/automode-classifier on|off` changes it for that session.
-  "enabled": true,
+  "enabled": false,
   // Append every decision to ~/.local/state/pi-automode-classifier/decisions.jsonl.
   "log": true,
 
