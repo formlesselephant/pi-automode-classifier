@@ -787,7 +787,7 @@ export class AutomodeFooterComponent implements Component {
       if (!clean) continue;
       leftParts.push(/\x1b\[/.test(clean) ? clean : this.theme.fg("dim", clean));
     }
-    const bottomLeft = leftParts.join(this.theme.fg("dim", " · "));
+    const bottomLeft = leftParts.join(this.theme.fg("dim", " │ "));
     const bottomRight = this.theme.fg("dim", this.isEnabled() ? "automode • on" : "automode • off");
     const bottomLine = alignLeftRight(bottomLeft, bottomRight, width);
 

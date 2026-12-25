@@ -283,3 +283,68 @@ test("AutomodeFooterComponent puts ensemble on left and automode • on/off flus
   assert.ok(lines[2].endsWith("<dim>automode • off</dim>"));
   comp.dispose();
 });
+
+test("AutomodeFooterComponent joins multiple extension statuses with │, omits │ for one status, and truncates on narrow terminals", () => {
+  let enabled = true;
+  let statuses = new Map([
+    ["ensemble", "ensemble • 1 running"],
+    ["smart-compact", "• 71% · cleanup available"],
+  ]);
+  const footerData = {
+    getGitBranch: () => "main",
+    getExtensionStatuses: () => statuses,
+    onBranchChange: () => () => {},
+  };
+  const h = makeHarness(false);
+  const comp = new AutomodeFooterComponent(
+    { requestRender() {} },
+    theme,
+    footerData,
+    h.ctx,
+    () => enabled,
+    () => "high",
+  );
+
+  // Two statuses: joined by dim " │ ", both texts preserved verbatim, right badge unchanged.
+  let lines = comp.render(120);
+  const twoPlain = stripAnsi(lines[2]);
+  assert.ok(
+    twoPlain.startsWith("<dim>ensemble • 1 running</dim><dim> │ </dim><dim>• 71% · cleanup available</dim>"),
+    `expected │ separator between statuses, got: ${twoPlain}`,
+  );
+  assert.ok(twoPlain.endsWith("<dim>automode • on</dim>"));
+
+  enabled = false;
+  lines = comp.render(120);
+  assert.ok(stripAnsi(lines[2]).endsWith("<dim>automode • off</dim>"));
+
+  // Single status: no vertical bar separator.
+  statuses = new Map([["ensemble", "ensemble • 1 running"]]);
+  lines = comp.render(120);
+  const onePlain = stripAnsi(lines[2]);
+  assert.ok(onePlain.startsWith("<dim>ensemble • 1 running</dim>"));
+  assert.ok(!onePlain.includes("│"), `single status should not contain │, got: ${onePlain}`);
+
+  // Narrow terminal: truncates cleanly without exceeding width.
+  statuses = new Map([
+    ["ensemble", "ensemble • 1 running"],
+    ["smart-compact", "• 71% · cleanup available"],
+  ]);
+  const narrowComp = new AutomodeFooterComponent(
+    { requestRender() {} },
+    plainTheme,
+    footerData,
+    h.ctx,
+    () => true,
+    () => "high",
+  );
+  const narrowWidth = 40;
+  const narrowLines = narrowComp.render(narrowWidth);
+  for (const line of narrowLines) {
+    assert.ok(visibleWidth(line) <= narrowWidth, `line exceeded width ${narrowWidth}: ${line}`);
+  }
+  assert.ok(narrowLines[2].startsWith("ensemble • 1 running │ "));
+
+  narrowComp.dispose();
+  comp.dispose();
+});
