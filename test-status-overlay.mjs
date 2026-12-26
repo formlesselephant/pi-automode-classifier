@@ -348,3 +348,60 @@ test("AutomodeFooterComponent joins multiple extension statuses with │, omits 
   narrowComp.dispose();
   comp.dispose();
 });
+
+test("AutomodeFooterComponent renders cost, (sub), cache hit rate, (auto), reasoning/non-reasoning models, and provider count", () => {
+  const footerData = {
+    getGitBranch: () => "main",
+    getExtensionStatuses: () => new Map(),
+    getAvailableProviderCount: () => 2,
+    onBranchChange: () => () => {},
+  };
+
+  // Case 1: API-billed reasoning model with cost, cache hit rate, (auto), and multiple providers
+  const apiCtx = {
+    hasUI: true,
+    mode: "tui",
+    cwd: "/Users/elephant/Developer/projects/pi-plugins/pi-automode-classifier",
+    model: { provider: "openai", id: "gpt-6.3-astra", contextWindow: 272_000, reasoning: true },
+    modelRegistry: { isUsingOAuth: () => false },
+    getContextUsage: () => ({ percent: 22.4, contextWindow: 272_000 }),
+    sessionManager: {
+      getBranch: () => [
+        { message: { role: "assistant", usage: { input: 100_000, output: 20_000, cacheRead: 900_000, cacheWrite: 0, cost: { total: 0.425 } } } },
+        { message: { role: "assistant", usage: { input: 50_000, output: 10_000, cacheRead: 450_000, cacheWrite: 0, cost: { total: 0.2 } } } },
+      ],
+      getSessionName: () => "",
+    },
+  };
+  const apiComp = new AutomodeFooterComponent({ requestRender() {} }, plainTheme, footerData, apiCtx, () => false, () => "medium");
+  const apiLines = apiComp.render(120);
+  assert.ok(apiLines[1].includes("↑150k ↓30k R1.4M CH90.0% $0.625 22.4%/272k (auto)"), `unexpected line 2: ${apiLines[1]}`);
+  assert.ok(apiLines[1].endsWith("(openai) gpt-6.3-astra • medium"), `unexpected model right: ${apiLines[1]}`);
+  apiComp.dispose();
+
+  // Case 2: OAuth subscription model shows (sub), thinking off shows "thinking off", autoCompactionEnabled=false omits (auto)
+  const subCtx = {
+    ...apiCtx,
+    autoCompactionEnabled: false,
+    modelRegistry: { isUsingOAuth: () => true },
+  };
+  const subComp = new AutomodeFooterComponent({ requestRender() {} }, plainTheme, footerData, subCtx, () => true, () => "off");
+  const subLines = subComp.render(120);
+  assert.ok(subLines[1].includes("$0.625 (sub) 22.4%/272k"), `expected (sub) without (auto), got: ${subLines[1]}`);
+  assert.ok(!subLines[1].includes("(auto)"), `auto should be omitted when disabled: ${subLines[1]}`);
+  assert.ok(subLines[1].endsWith("(openai) gpt-6.3-astra • thinking off"), `expected thinking off: ${subLines[1]}`);
+  subComp.dispose();
+
+  // Case 3: Non-reasoning model with single provider omits thinking level and (provider) prefix
+  const singleProviderData = { ...footerData, getAvailableProviderCount: () => 1 };
+  const plainModelCtx = {
+    ...apiCtx,
+    model: { provider: "deepseek", id: "deepseek-flash", contextWindow: 128_000, reasoning: false },
+  };
+  const plainComp = new AutomodeFooterComponent({ requestRender() {} }, plainTheme, singleProviderData, plainModelCtx, () => false, () => "low");
+  const plainLines = plainComp.render(120);
+  assert.ok(plainLines[1].endsWith("deepseek-flash"), `non-reasoning single-provider model should omit provider and thinking: ${plainLines[1]}`);
+  assert.ok(!plainLines[1].includes("(deepseek)"), `single provider should omit (deepseek): ${plainLines[1]}`);
+  assert.ok(!plainLines[1].includes("• low"), `non-reasoning model should omit thinking: ${plainLines[1]}`);
+  plainComp.dispose();
+});

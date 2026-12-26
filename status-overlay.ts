@@ -621,6 +621,7 @@ export async function showStatusOverlay(
 interface FooterDataSubset {
   getGitBranch(): string | null;
   getExtensionStatuses(): ReadonlyMap<string, string>;
+  getAvailableProviderCount?: () => number;
   onBranchChange(callback: () => void): () => void;
 }
 
@@ -669,13 +670,28 @@ export function alignLeftRight(left: string, right: string, width: number): stri
   return safeLeft;
 }
 
-function summarizeBranchTokens(ctx: ExtensionContext): { input: number; output: number; cacheRead: number; cacheWrite: number } {
+interface UsageLike {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  cost?: { total?: number };
+}
+
+function summarizeBranchTokens(ctx: ExtensionContext): {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+} {
   let input = 0;
   let output = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
+  let cost = 0;
   try {
-    const branch = (ctx.sessionManager?.getBranch?.() ?? []) as { message?: { role?: string; usage?: Record<string, number> } }[];
+    const branch = (ctx.sessionManager?.getBranch?.() ?? []) as { message?: { role?: string; usage?: UsageLike } }[];
     for (const entry of branch) {
       const u = entry?.message?.role === "assistant" ? entry.message.usage : undefined;
       if (!u) continue;
@@ -683,11 +699,24 @@ function summarizeBranchTokens(ctx: ExtensionContext): { input: number; output: 
       if (typeof u.output === "number") output += u.output;
       if (typeof u.cacheRead === "number") cacheRead += u.cacheRead;
       if (typeof u.cacheWrite === "number") cacheWrite += u.cacheWrite;
+      if (typeof u.cost?.total === "number" && Number.isFinite(u.cost.total)) cost += u.cost.total;
     }
   } catch {
     // Ignore stale session manager during shutdown.
   }
-  return { input, output, cacheRead, cacheWrite };
+  return { input, output, cacheRead, cacheWrite, cost };
+}
+
+function isAutoCompactionEnabled(ctx: ExtensionContext): boolean {
+  const raw = ctx as {
+    autoCompactionEnabled?: boolean;
+    settingsManager?: { getCompactionEnabled?: () => boolean };
+  };
+  if (typeof raw.autoCompactionEnabled === "boolean") return raw.autoCompactionEnabled;
+  if (typeof raw.settingsManager?.getCompactionEnabled === "function") {
+    return Boolean(raw.settingsManager.getCompactionEnabled());
+  }
+  return true;
 }
 
 export class AutomodeFooterComponent implements Component {
@@ -753,6 +782,15 @@ export class AutomodeFooterComponent implements Component {
     if (totals.output > 0) tokenParts.push(`↓${formatFooterTokens(totals.output)}`);
     if (totals.cacheRead > 0) tokenParts.push(`R${formatFooterTokens(totals.cacheRead)}`);
     if (totals.cacheWrite > 0) tokenParts.push(`W${formatFooterTokens(totals.cacheWrite)}`);
+    const cacheDenom = totals.input + totals.cacheRead + totals.cacheWrite;
+    if (totals.cacheRead > 0 && cacheDenom > 0) {
+      tokenParts.push(`CH${((totals.cacheRead / cacheDenom) * 100).toFixed(1)}%`);
+    }
+    const reg = this.ctx.modelRegistry as { isUsingOAuth?: (m: unknown) => boolean } | undefined;
+    const usingSubscription = Boolean(model && reg?.isUsingOAuth?.(model));
+    if (totals.cost > 0 || usingSubscription) {
+      tokenParts.push(`$${totals.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`);
+    }
 
     const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
     const contextPctVal = contextUsage?.percent ?? 0;
@@ -760,10 +798,14 @@ export class AutomodeFooterComponent implements Component {
       contextUsage?.percent !== null && contextUsage?.percent !== undefined
         ? contextPctVal.toFixed(1)
         : "?";
-    const contextDisplay =
+    const baseContextDisplay =
       contextWindow > 0
         ? `${contextPct === "?" ? "?" : `${contextPct}%`}/${formatFooterTokens(contextWindow)}`
         : "";
+    const contextDisplay =
+      baseContextDisplay && isAutoCompactionEnabled(this.ctx)
+        ? `${baseContextDisplay} (auto)`
+        : baseContextDisplay;
 
     const styledContext = !contextDisplay
       ? ""
@@ -776,8 +818,13 @@ export class AutomodeFooterComponent implements Component {
     const statsLeft = [tokenParts.length ? this.theme.fg("dim", tokenParts.join(" ")) : "", styledContext].filter(Boolean).join(" ");
 
     const modelName = model?.id || "no-model";
-    const rightBase = `${modelName} • ${thinking}`;
-    const modelRight = this.theme.fg("dim", model ? `(${model.provider}) ${rightBase}` : rightBase);
+    let rightBase = modelName;
+    if (model?.reasoning) {
+      rightBase = `${modelName} • ${thinking === "off" ? "thinking off" : thinking}`;
+    }
+    const providerCount = this.footerData.getAvailableProviderCount?.();
+    const showProvider = Boolean(model?.provider) && (providerCount === undefined || providerCount > 1);
+    const modelRight = this.theme.fg("dim", showProvider ? `(${model!.provider}) ${rightBase}` : rightBase);
     const statsLine = alignLeftRight(statsLeft, modelRight, width);
 
     const statuses = this.footerData.getExtensionStatuses();
